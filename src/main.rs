@@ -41,9 +41,11 @@ struct AppState {
     sem: Arc<Semaphore>,
     key: Option<Arc<String>>,
     // The backend counts distinct recent x-session-ids against the per-account
-    // 4-session limit. Reuse ONE id for headerless requests instead of minting
-    // a new uuid per call, or the proxy itself exhausts your slots.
-    default_session: Arc<String>,
+    // 4-session limit, AND allows only one in-flight request per session id.
+    // So: a small rotating pool - concurrent requests land on different ids
+    // (no per-session 429) while total ids stay under the slot limit.
+    session_pool: Arc<Vec<String>>,
+    pool_idx: Arc<std::sync::atomic::AtomicUsize>,
     log_path: Arc<PathBuf>,
 }
 
@@ -148,9 +150,18 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "messages[] required"}}))).into_response();
     }
 
-    // model: bare id or "free-pi/<id>"; default = first free model
+    // log every request BEFORE validation, so client misconfigurations show up too
+    let stream = body.0.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    let msg_count = body.0.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
+    let tool_count = body.0.get("tools").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
+    log_line(&state, &format!(
+        "POST /v1/chat/completions model={} stream={stream} msgs={msg_count} tools={tool_count}",
+        body.0.get("model").and_then(|m| m.as_str()).unwrap_or("(default)")
+    ));
+
+    // model: accept bare id or "<any-provider>/<id>" (opencode sends provider-prefixed ids)
     let requested = body.0.get("model").and_then(|m| m.as_str()).unwrap_or("");
-    let wanted = requested.trim_start_matches("free-pi/").to_string();
+    let wanted = requested.rsplit('/').next().unwrap_or("").to_string();
     let wanted = if wanted.is_empty() { state.catalog[0].clone() } else { wanted };
     if !state.catalog.contains(&wanted) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message":
@@ -158,18 +169,15 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         .into_response();
     }
 
-    // stable backend session per conversation thread; one shared id otherwise
+    // stable backend session per conversation thread; rotate a small pool otherwise
     let session_id = headers
         .get("x-conversation-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| state.default_session.to_string());
-
-    let stream = body.0.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
-    let msg_count = body.0.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
-    log_line(&state, &format!(
-        "POST /v1/chat/completions model={wanted} stream={stream} msgs={msg_count} session={session_id}"
-    ));
+        .unwrap_or_else(|| {
+            let i = state.pool_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.session_pool[i % state.session_pool.len()].clone()
+        });
 
     // stay under the backend's 4-sessions-per-account limit
     let _permit = match state.sem.try_acquire() {
@@ -179,11 +187,12 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         .into_response(),
     };
 
-    let payload = json!({
-        "model": wanted,
-        "messages": messages,
-        "stream": stream,
-    });
+    // forward the client body as-is (tools, tool_choice, temperature, ...);
+    // only override the model with the resolved id. The backend converts the
+    // models' native DSML tool-call markup into proper OpenAI tool_calls when
+    // `tools` is present.
+    let mut payload = body.0.clone();
+    payload["model"] = json!(wanted);
 
     let res = state
         .http
@@ -302,7 +311,7 @@ where
 #[tokio::main]
 async fn main() {
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8088);
+    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8789);
     let max_conc: usize = std::env::var("MAX_CONCURRENT").ok().and_then(|p| p.parse().ok()).unwrap_or(3);
     let log_path = std::env::var("GLM_PROXY_LOG").map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("glm-proxy.log"));
@@ -321,7 +330,8 @@ async fn main() {
         catalog: Arc::new(catalog),
         sem: Arc::new(Semaphore::new(max_conc)),
         key: std::env::var("OPENAI_COMPAT_KEY").ok().map(Arc::from),
-        default_session: Arc::new(uuid::Uuid::new_v4().to_string()),
+        session_pool: Arc::new((0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect()),
+        pool_idx: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         log_path: Arc::new(log_path.clone()),
     };
     println!("[log] writing to {}", log_path.display());
