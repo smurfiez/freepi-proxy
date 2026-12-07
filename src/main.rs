@@ -3,7 +3,7 @@
 // Talks directly to https://api.freepi.ai/v1 (OpenAI-compatible wire format) using
 // the sign-in token from ~/.free-pi/agent/credentials.json - no node subprocess.
 //
-//   GET  /v1/models              -> free models from the live catalog
+//   GET  /v1/models              -> all models from the live catalog (free flag on each)
 //   POST /v1/chat/completions    -> forwarded to the backend (stream or not)
 //
 // Env:
@@ -37,7 +37,7 @@ const FALLBACK_MODEL: &str = "glm-5.3-flash";
 #[derive(Clone)]
 struct AppState {
     http: reqwest::Client,
-    catalog: Arc<Vec<String>>,
+    catalog: Arc<Vec<ModelInfo>>,
     sem: Arc<Semaphore>,
     key: Option<Arc<String>>,
     // The backend counts distinct recent x-session-ids against the per-account
@@ -84,22 +84,31 @@ fn dirs_home() -> Option<std::path::PathBuf> {
 }
 
 // ---------------------------------------------------------------- catalog
-/// Free models from the backend's public /client-version endpoint.
-async fn fetch_free_models(http: &reqwest::Client) -> Vec<String> {
+/// All models from the backend's public /client-version endpoint, keeping the
+/// free flag so the default model can still prefer a free one.
+#[derive(Clone)]
+struct ModelInfo {
+    id: String,
+    free: bool,
+}
+
+async fn fetch_models(http: &reqwest::Client) -> Vec<ModelInfo> {
     match http.get(format!("{BACKEND}/client-version")).send().await {
         Ok(res) if res.status().is_success() => match res.json::<Value>().await {
             Ok(v) => {
-                let ids: Vec<String> = v["models"]
+                let models: Vec<ModelInfo> = v["models"]
                     .as_array()
                     .map(|a| {
                         a.iter()
-                            .filter(|m| m["free"] == json!(true) && m["section"] != "defense")
-                            .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                            .filter_map(|m| {
+                                let id = m["id"].as_str()?.to_string();
+                                Some(ModelInfo { id, free: m["free"] == json!(true) })
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
-                if !ids.is_empty() {
-                    return ids;
+                if !models.is_empty() {
+                    return models;
                 }
             }
             Err(e) => eprintln!("[warn] catalog parse failed: {e}"),
@@ -108,7 +117,7 @@ async fn fetch_free_models(http: &reqwest::Client) -> Vec<String> {
         Err(e) => eprintln!("[warn] catalog fetch failed: {e}"),
     }
     eprintln!("[warn] falling back to {FALLBACK_MODEL} only");
-    vec![FALLBACK_MODEL.to_string()]
+    vec![ModelInfo { id: FALLBACK_MODEL.to_string(), free: true }]
 }
 
 // ---------------------------------------------------------------- handlers
@@ -129,8 +138,8 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     }
     Json(json!({
         "object": "list",
-        "data": state.catalog.iter().map(|id| json!({
-            "id": id, "object": "model", "owned_by": "free-pi"
+        "data": state.catalog.iter().map(|m| json!({
+            "id": m.id, "object": "model", "owned_by": "free-pi", "free": m.free
         })).collect::<Vec<_>>()
     })).into_response()
 }
@@ -162,10 +171,17 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     // model: accept bare id or "<any-provider>/<id>" (opencode sends provider-prefixed ids)
     let requested = body.0.get("model").and_then(|m| m.as_str()).unwrap_or("");
     let wanted = requested.rsplit('/').next().unwrap_or("").to_string();
-    let wanted = if wanted.is_empty() { state.catalog[0].clone() } else { wanted };
-    if !state.catalog.contains(&wanted) {
+    // default = first free model (fall back to the first model in the catalog)
+    let wanted = if wanted.is_empty() {
+        state.catalog.iter().find(|m| m.free)
+            .or_else(|| state.catalog.first())
+            .map(|m| m.id.clone())
+            .unwrap_or_default()
+    } else { wanted };
+    if !state.catalog.iter().any(|m| m.id == wanted) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message":
-            format!("unknown model '{}'. Available free models: {}", requested, state.catalog.join(", "))}})))
+            format!("unknown model '{}'. Available models: {}", requested,
+                state.catalog.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "))}})))
         .into_response();
     }
 
@@ -322,8 +338,11 @@ async fn main() {
     }
 
     let http = reqwest::Client::new();
-    let catalog = fetch_free_models(&http).await;
-    println!("[catalog] {} free model(s): {}", catalog.len(), catalog.join(", "));
+    let catalog = fetch_models(&http).await;
+    let free_count = catalog.iter().filter(|m| m.free).count();
+    println!("[catalog] {} model(s), {} free: {}", catalog.len(), free_count,
+        catalog.iter().map(|m| if m.free { m.id.clone() } else { format!("{} (premium)", m.id) })
+            .collect::<Vec<_>>().join(", "));
 
     let state = AppState {
         http,

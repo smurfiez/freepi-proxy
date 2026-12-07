@@ -79,8 +79,9 @@ by the CLI, the proxy picks it up without a restart.
 
 ## Models
 
-`GET /v1/models` lists the models free-pi currently marks free (fetched from the public
-`/client-version` endpoint at startup). Pass one per request:
+`GET /v1/models` lists **every** model in free-pi's live catalog (fetched from the public
+`/client-version` endpoint at startup), with a `free` flag on each — free models cost no
+credits, the rest spend premium credits. Pass one per request:
 
 ```json
 {"model": "deepseek-v4.1-flash", ...}
