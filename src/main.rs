@@ -22,9 +22,12 @@ use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::TryStreamExt;
+use futures::{Stream, TryStreamExt};
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::Semaphore;
 
 const BACKEND: &str = "https://api.freepi.ai";
@@ -41,6 +44,23 @@ struct AppState {
     // 4-session limit. Reuse ONE id for headerless requests instead of minting
     // a new uuid per call, or the proxy itself exhausts your slots.
     default_session: Arc<String>,
+    log_path: Arc<PathBuf>,
+}
+
+/// Append a timestamped line to the log file and stdout.
+fn log_line(state: &AppState, msg: &str) {
+    let ts = humantime::format_rfc3339_seconds(std::time::SystemTime::now());
+    let line = format!("[{ts}] {msg}");
+    println!("{line}");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&*state.log_path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn snippet(bytes: &[u8], max: usize) -> String {
+    let s = String::from_utf8_lossy(&bytes[..bytes.len().min(max)]);
+    s.replace('\n', " \\n ")
 }
 
 // ---------------------------------------------------------------- token
@@ -101,6 +121,7 @@ fn auth_ok(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    log_line(&state, "GET /v1/models");
     if !auth_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "bad bearer token"}}))).into_response();
     }
@@ -145,6 +166,10 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         .unwrap_or_else(|| state.default_session.to_string());
 
     let stream = body.0.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    let msg_count = body.0.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
+    log_line(&state, &format!(
+        "POST /v1/chat/completions model={wanted} stream={stream} msgs={msg_count} session={session_id}"
+    ));
 
     // stay under the backend's 4-sessions-per-account limit
     let _permit = match state.sem.try_acquire() {
@@ -171,23 +196,33 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         .await;
 
     match res {
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": {"message": format!("backend request failed: {e}")}})),
-        ).into_response(),
+        Err(e) => {
+            log_line(&state, &format!("upstream ERROR: {e}"));
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": {"message": format!("backend request failed: {e}")}})),
+            ).into_response()
+        }
         Ok(up) => {
             let status = StatusCode::from_u16(up.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
             if stream {
-                // pass the backend's SSE stream straight through
+                // pass the backend's SSE stream straight through, logging its first bytes
                 let byte_stream = up.bytes_stream().map_err(|e| {
                     std::io::Error::new(std::io::ErrorKind::Other, e)
                 });
+                let tee = LogStream {
+                    inner: byte_stream,
+                    buf: Vec::new(),
+                    total: 0,
+                    state: state.clone(),
+                    label: format!("stream {status} model={wanted} session={session_id}"),
+                };
                 Response::builder()
                     .status(status)
                     .header("content-type", "text/event-stream")
                     .header("cache-control", "no-cache")
-                    .body(axum::body::Body::from_stream(byte_stream))
+                    .body(axum::body::Body::from_stream(tee))
                     .unwrap()
             } else {
                 let ct = up
@@ -197,6 +232,21 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
                     .unwrap_or("application/json")
                     .to_string();
                 let bytes = up.bytes().await.unwrap_or_default();
+                if status.is_success() {
+                    let reply = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v["choices"][0]["message"]["content"].as_str().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    log_line(&state, &format!(
+                        "reply {status} model={wanted} session={session_id}: {}",
+                        snippet(reply.as_bytes(), 300)
+                    ));
+                } else {
+                    log_line(&state, &format!(
+                        "upstream {status} model={wanted} session={session_id}: {}",
+                        snippet(&bytes, 400)
+                    ));
+                }
                 Response::builder()
                     .status(status)
                     .header("content-type", ct)
@@ -207,12 +257,55 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     }
 }
 
+/// Stream wrapper: passes bytes through untouched, logs the first 1 KiB and
+/// the total size when the upstream stream ends.
+struct LogStream<S> {
+    inner: S,
+    buf: Vec<u8>,
+    total: usize,
+    state: AppState,
+    label: String,
+}
+
+impl<S> Stream for LogStream<S>
+where
+    S: Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Unpin,
+{
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                self.total += chunk.len();
+                if self.buf.len() < 1024 {
+                    let take = (1024 - self.buf.len()).min(chunk.len());
+                    self.buf.extend_from_slice(&chunk[..take]);
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                log_line(&self.state, &format!("{}: stream ERROR: {e}", self.label));
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                log_line(&self.state, &format!(
+                    "{}: done total={}B first-bytes: {}",
+                    self.label, self.total, snippet(&self.buf, 300)
+                ));
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- main
 #[tokio::main]
 async fn main() {
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8088);
     let max_conc: usize = std::env::var("MAX_CONCURRENT").ok().and_then(|p| p.parse().ok()).unwrap_or(3);
+    let log_path = std::env::var("GLM_PROXY_LOG").map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("glm-proxy.log"));
 
     if read_jwt().is_none() {
         eprintln!("No free-pi token in ~/.free-pi/agent/credentials.json - run free-pi-cli once to sign in.");
@@ -229,7 +322,9 @@ async fn main() {
         sem: Arc::new(Semaphore::new(max_conc)),
         key: std::env::var("OPENAI_COMPAT_KEY").ok().map(Arc::from),
         default_session: Arc::new(uuid::Uuid::new_v4().to_string()),
+        log_path: Arc::new(log_path.clone()),
     };
+    println!("[log] writing to {}", log_path.display());
 
     let app = Router::new()
         .route("/v1/models", get(models))
