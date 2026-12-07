@@ -1,0 +1,261 @@
+// glm-proxy-rs: OpenAI-compatible endpoint over free-pi's free models.
+//
+// Talks directly to https://api.freepi.ai/v1 (OpenAI-compatible wire format) using
+// the sign-in token from ~/.free-pi/agent/credentials.json - no node subprocess.
+//
+//   GET  /v1/models              -> free models from the live catalog
+//   POST /v1/chat/completions    -> forwarded to the backend (stream or not)
+//
+// Env:
+//   PORT               default 8088
+//   HOST               default 0.0.0.0 (LAN); set 127.0.0.1 for loopback only
+//   OPENAI_COMPAT_KEY  optional; if set, clients must send `Authorization: Bearer <key>`
+//   MAX_CONCURRENT     default 3 - free-pi allows 4 concurrent sessions per account,
+//                      leave one slot for your own CLI session.
+//
+// Stateless by design: each request forwards the client's full messages[]. Send an
+// `X-Conversation-Id` header to give the backend a stable session id for a thread
+// (it maps to the backend's x-session-id, which the 4-slot limit is keyed on).
+
+use axum::extract::State;
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::TryStreamExt;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+const BACKEND: &str = "https://api.freepi.ai";
+const CLIENT_VERSION: &str = "0.6.30";
+const FALLBACK_MODEL: &str = "glm-5.3-flash";
+
+#[derive(Clone)]
+struct AppState {
+    http: reqwest::Client,
+    catalog: Arc<Vec<String>>,
+    sem: Arc<Semaphore>,
+    key: Option<Arc<String>>,
+}
+
+// ---------------------------------------------------------------- token
+/// Read the free-pi sign-in JWT from ~/.free-pi/agent/credentials.json ({token, issuer}).
+/// Re-read on every request so a CLI-side re-login is picked up without a restart.
+fn read_jwt() -> Option<String> {
+    let path = dirs_home()?.join(".free-pi/agent/credentials.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("token")?.as_str().map(|s| s.to_string())
+}
+
+fn dirs_home() -> Option<std::path::PathBuf> {
+    // Linux/macOS set HOME; native Windows sets USERPROFILE (Git Bash sets both)
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(std::path::PathBuf::from)
+}
+
+// ---------------------------------------------------------------- catalog
+/// Free models from the backend's public /client-version endpoint.
+async fn fetch_free_models(http: &reqwest::Client) -> Vec<String> {
+    match http.get(format!("{BACKEND}/client-version")).send().await {
+        Ok(res) if res.status().is_success() => match res.json::<Value>().await {
+            Ok(v) => {
+                let ids: Vec<String> = v["models"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|m| m["free"] == json!(true) && m["section"] != "defense")
+                            .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !ids.is_empty() {
+                    return ids;
+                }
+            }
+            Err(e) => eprintln!("[warn] catalog parse failed: {e}"),
+        },
+        Ok(res) => eprintln!("[warn] catalog fetch status {}", res.status()),
+        Err(e) => eprintln!("[warn] catalog fetch failed: {e}"),
+    }
+    eprintln!("[warn] falling back to {FALLBACK_MODEL} only");
+    vec![FALLBACK_MODEL.to_string()]
+}
+
+// ---------------------------------------------------------------- handlers
+fn auth_ok(state: &AppState, headers: &HeaderMap) -> bool {
+    match &state.key {
+        None => true,
+        Some(expected) => headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == format!("Bearer {expected}")),
+    }
+}
+
+async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !auth_ok(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "bad bearer token"}}))).into_response();
+    }
+    Json(json!({
+        "object": "list",
+        "data": state.catalog.iter().map(|id| json!({
+            "id": id, "object": "model", "owned_by": "free-pi"
+        })).collect::<Vec<_>>()
+    })).into_response()
+}
+
+async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Value>) -> Response {
+    if !auth_ok(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "bad bearer token"}}))).into_response();
+    }
+
+    let Some(token) = read_jwt() else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message":
+            "no free-pi token in ~/.free-pi/agent/credentials.json - run free-pi-cli once to sign in"}}))).into_response();
+    };
+
+    let messages = body.0.get("messages").cloned().unwrap_or(Value::Null);
+    if !messages.is_array() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "messages[] required"}}))).into_response();
+    }
+
+    // model: bare id or "free-pi/<id>"; default = first free model
+    let requested = body.0.get("model").and_then(|m| m.as_str()).unwrap_or("");
+    let wanted = requested.trim_start_matches("free-pi/").to_string();
+    let wanted = if wanted.is_empty() { state.catalog[0].clone() } else { wanted };
+    if !state.catalog.contains(&wanted) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message":
+            format!("unknown model '{}'. Available free models: {}", requested, state.catalog.join(", "))}})))
+        .into_response();
+    }
+
+    // stable backend session per conversation thread; fresh uuid otherwise
+    let session_id = headers
+        .get("x-conversation-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let stream = body.0.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+
+    // stay under the backend's 4-sessions-per-account limit
+    let _permit = match state.sem.try_acquire() {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message":
+            format!("proxy busy: max {} concurrent backend call(s)", state.sem.available_permits() + 1)}})))
+        .into_response(),
+    };
+
+    let payload = json!({
+        "model": wanted,
+        "messages": messages,
+        "stream": stream,
+    });
+
+    let res = state
+        .http
+        .post(format!("{BACKEND}/v1/chat/completions"))
+        .bearer_auth(&token)
+        .header("x-client-version", CLIENT_VERSION)
+        .header("x-session-id", &session_id)
+        .json(&payload)
+        .send()
+        .await;
+
+    match res {
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {"message": format!("backend request failed: {e}")}})),
+        ).into_response(),
+        Ok(up) => {
+            let status = StatusCode::from_u16(up.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            if stream {
+                // pass the backend's SSE stream straight through
+                let byte_stream = up.bytes_stream().map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::Other, e)
+                });
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "text/event-stream")
+                    .header("cache-control", "no-cache")
+                    .body(axum::body::Body::from_stream(byte_stream))
+                    .unwrap()
+            } else {
+                let ct = up
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string();
+                let bytes = up.bytes().await.unwrap_or_default();
+                Response::builder()
+                    .status(status)
+                    .header("content-type", ct)
+                    .body(axum::body::Body::from(bytes))
+                    .unwrap()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- main
+#[tokio::main]
+async fn main() {
+    let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8088);
+    let max_conc: usize = std::env::var("MAX_CONCURRENT").ok().and_then(|p| p.parse().ok()).unwrap_or(3);
+
+    if read_jwt().is_none() {
+        eprintln!("No free-pi token in ~/.free-pi/agent/credentials.json - run free-pi-cli once to sign in.");
+        std::process::exit(1);
+    }
+
+    let http = reqwest::Client::new();
+    let catalog = fetch_free_models(&http).await;
+    println!("[catalog] {} free model(s): {}", catalog.len(), catalog.join(", "));
+
+    let state = AppState {
+        http,
+        catalog: Arc::new(catalog),
+        sem: Arc::new(Semaphore::new(max_conc)),
+        key: std::env::var("OPENAI_COMPAT_KEY").ok().map(Arc::from),
+    };
+
+    let app = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.unwrap();
+    let lan = if host == "0.0.0.0" {
+        local_ip_hint()
+    } else {
+        None
+    };
+    let mut urls = format!("http://127.0.0.1:{port}/v1");
+    if let Some(ip) = lan {
+        urls = format!("{urls} and http://{ip}:{port}/v1");
+    }
+    println!(
+        "glm-proxy-rs: free-pi on {urls} (auth {})",
+        if state.key.is_some() { "on" } else { "OFF" }
+    );
+    if host != "127.0.0.1" && state.key.is_none() {
+        eprintln!("[warn] listening on the LAN with NO auth - anyone on this network can spend your free-pi allowance.");
+        eprintln!("       set OPENAI_COMPAT_KEY=<secret> and have clients send: Authorization: Bearer <secret>");
+    }
+    axum::serve(listener, app).await.unwrap();
+}
+
+/// First site-local IPv4 address, for the startup banner (best effort).
+fn local_ip_hint() -> Option<String> {
+    // cheap trick: a UDP "connect" picks a route without sending packets
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.168.0.1:1").ok()?;
+    s.local_addr().ok().map(|a| a.ip().to_string())
+}

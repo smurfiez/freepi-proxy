@@ -1,0 +1,26 @@
+# systemd user service for glm-proxy-rs
+# install:  mkdir -p ~/.config/systemd/user && cp glm-proxy.service ~/.config/systemd/user/
+#           systemctl --user daemon-reload
+#           systemctl --user enable --now glm-proxy
+# note:     edit Environment= lines first (secret, port); run `loginctl enable-linger <user>`
+#           if it should keep running after you log out.
+
+[Unit]
+Description=OpenAI-compatible endpoint over free-pi free models (Rust)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/glm-proxy-rs
+ExecStart=%h/glm-proxy-rs/target/release/glm-proxy
+Environment=PORT=8088
+Environment=HOST=0.0.0.0
+# NOTE: no auth by default (per your choice). Anyone on the LAN can spend your
+#       free-pi allowance. To require a key, uncomment OPENAI_COMPAT_KEY and have
+#       clients send: Authorization: Bearer <secret>
+# Environment=OPENAI_COMPAT_KEY=change-me
+Environment=MAX_CONCURRENT=3
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
