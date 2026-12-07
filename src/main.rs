@@ -207,7 +207,32 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     // only override the model with the resolved id. The backend converts the
     // models' native DSML tool-call markup into proper OpenAI tool_calls when
     // `tools` is present.
+    // Strip image parts from message content: free-pi rejects image input on this
+    // account ("image input is not available"), so replace them with a placeholder
+    // instead of letting the request fail. Pure-text clients are unaffected.
     let mut payload = body.0.clone();
+    let mut dropped_images = 0usize;
+    if let Some(msgs) = payload["messages"].as_array_mut() {
+        for msg in msgs.iter_mut() {
+            let Some(parts) = msg.get("content").and_then(|c| c.as_array()).cloned() else { continue };
+            if parts.iter().any(|p| p["type"] == json!("image_url") || p["type"] == json!("image")) {
+                dropped_images += parts.iter()
+                    .filter(|p| p["type"] == json!("image_url") || p["type"] == json!("image")).count();
+                let kept: Vec<Value> = parts.iter().filter(|p| {
+                    p["type"] != json!("image_url") && p["type"] != json!("image")
+                }).cloned().collect();
+                let mut new_parts = kept;
+                if new_parts.is_empty() || new_parts.iter().all(|p| p["type"] != json!("text")) {
+                    new_parts.push(json!({"type": "text", "text":
+                        "[image removed: this backend does not support image input]"}));
+                }
+                msg["content"] = Value::Array(new_parts);
+            }
+        }
+    }
+    if dropped_images > 0 {
+        log_line(&state, &format!("stripped {dropped_images} image part(s) from request (image input not supported)"));
+    }
     payload["model"] = json!(wanted);
 
     let res = state

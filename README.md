@@ -108,6 +108,18 @@ The reply comes back with `finish_reason: "tool_calls"` and structured
 Note: tool calling is only as good as the small free models driving it; DeepSeek V4.1 Flash
 and GLM 5.3 Flash handle it best.
 
+## Image input
+
+The free-pi backend rejects image input on free accounts (`image input is not available
+for this account`). The proxy strips `image_url`/`image` parts from incoming messages and
+replaces them with a `[image removed: …]` placeholder, so image-happy clients fail softly
+instead of erroring (each strip is logged). To stop clients *offering* image input in the
+first place, mark models as non-visual in their config — e.g. in opencode:
+
+```json
+"capabilities": { "tools": true, "attachment": false }
+```
+
 ## Session limits (read this if you see 409/429)
 
 free-pi enforces two limits per account:
