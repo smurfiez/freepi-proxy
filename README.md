@@ -1,4 +1,4 @@
-# glm-proxy
+# freepi-proxy
 
 A tiny, zero-config **OpenAI-compatible API endpoint** backed by [free-pi](https://freepi.ai)'s
 free models (Particle-1, DeepSeek V4.1 Flash, GLM 5.3 Flash — whatever the backend currently
@@ -8,7 +8,7 @@ marks as free). Written in Rust, one small binary, no API keys to manage.
 your apps (OpenAI SDK, opencode, curl, …)
         │  OpenAI wire format: /v1/chat/completions, /v1/models
         ▼
-   glm-proxy (this crate, ~400 lines)
+   freepi-proxy (this crate, ~400 lines)
         │  Bearer <sign-in token>, OpenAI-compatible backend
         ▼
    api.freepi.ai  ←  free-pi account (ad-funded free inference)
@@ -44,10 +44,10 @@ your apps (OpenAI SDK, opencode, curl, …)
 ## Quick start
 
 ```bash
-git clone https://github.com/smurfiez/glm-proxy
-cd glm-proxy
+git clone https://github.com/smurfiez/freepi-proxy
+cd freepi-proxy
 cargo build --release
-OPENAI_COMPAT_KEY=<pick-a-secret> ./target/release/glm-proxy
+OPENAI_COMPAT_KEY=<pick-a-secret> ./target/release/freepi-proxy
 ```
 
 Then point any OpenAI client at it:
@@ -72,7 +72,7 @@ Or with the OpenAI Python/JS SDKs, set `base_url` / `OPENAI_BASE_URL` the same w
 | `HOST` | `0.0.0.0` | bind address; `127.0.0.1` for loopback only |
 | `OPENAI_COMPAT_KEY` | *(unset = no auth)* | if set, clients must send `Authorization: Bearer <key>` |
 | `MAX_CONCURRENT` | `3` | max in-flight backend calls (see session limits below) |
-| `GLM_PROXY_LOG` | `glm-proxy.log` | log file path (in the working directory) |
+| `GLM_PROXY_LOG` | `freepi-proxy.log` | log file path (in the working directory) |
 
 The token is re-read from disk **on every request**, so if your free-pi sign-in is refreshed
 by the CLI, the proxy picks it up without a restart.
@@ -86,7 +86,7 @@ by the CLI, the proxy picks it up without a restart.
 {"model": "deepseek-v4.1-flash", ...}
 ```
 
-Provider-prefixed ids are accepted too (`glm-proxy/glm-5.3-flash`, `free-pi/particle`).
+Provider-prefixed ids are accepted too (`freepi-proxy/glm-5.3-flash`, `free-pi/particle`).
 Unknown ids get a `400` listing the valid ones. The default is the first free model.
 
 ## Tool calling
@@ -124,7 +124,7 @@ Sending your own `X-Conversation-Id` header gives a thread a stable backend sess
 
 ## Logging
 
-Every request and reply is logged to `glm-proxy.log` (override with `GLM_PROXY_LOG`), e.g.:
+Every request and reply is logged to `freepi-proxy.log` (override with `GLM_PROXY_LOG`), e.g.:
 
 ```
 [2026-12-07T08:03:39Z] POST /v1/chat/completions model=glm-5.3-flash stream=false msgs=1 tools=1
@@ -136,12 +136,12 @@ The log also mirrors to stdout (systemd journal picks it up).
 
 ## Keep it running
 
-**Linux (systemd user service)** — edit `OPENAI_COMPAT_KEY` in `glm-proxy.service` first:
+**Linux (systemd user service)** — edit `OPENAI_COMPAT_KEY` in `freepi-proxy.service` first:
 
 ```bash
-mkdir -p ~/.config/systemd/user && cp glm-proxy.service ~/.config/systemd/user/
+mkdir -p ~/.config/systemd/user && cp freepi-proxy.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now glm-proxy
+systemctl --user enable --now freepi-proxy
 loginctl enable-linger $USER    # keep running after logout
 ```
 
@@ -150,8 +150,8 @@ loginctl enable-linger $USER    # keep running after logout
 ```powershell
 winget install Rustlang.Rustup OpenJS.NodeJS.LTS
 npm i -g free-pi-cli@latest ; free-pi-cli
-powershell -ExecutionPolicy Bypass -File .\glm-proxy.ps1            # checks + build
-powershell -ExecutionPolicy Bypass -File .\glm-proxy.ps1 -Run       # + start
+powershell -ExecutionPolicy Bypass -File .\freepi-proxy.ps1            # checks + build
+powershell -ExecutionPolicy Bypass -File .\freepi-proxy.ps1 -Run       # + start
 ```
 
 Token lives at `C:\Users\<you>\.free-pi\agent\credentials.json`. Allow the firewall prompt
@@ -164,7 +164,7 @@ Add to `~/.config/opencode/opencode.json`:
 ```json
 {
   "providers": {
-    "glm-proxy": {
+    "freepi-proxy": {
       "name": "GLM Proxy (free-pi)",
       "package": "@opencode/ai/providers/openai-compatible",
       "options": { "baseURL": "http://<host>:8789/v1", "apiKey": "anything" },
@@ -185,7 +185,7 @@ non-empty — opencode refuses to start a provider without one.
 
 | symptom | cause / fix |
 |---|---|
-| `invalid or expired token` in your client, nothing in `glm-proxy.log` | the client never reached the proxy — check `baseURL` ends in `/v1` and that a non-empty API key is configured client-side |
+| `invalid or expired token` in your client, nothing in `freepi-proxy.log` | the client never reached the proxy — check `baseURL` ends in `/v1` and that a non-empty API key is configured client-side |
 | `409` with `concurrent_session` | free-pi account is at its 4-session limit; `/close-other-session` in the CLI, or wait ~30 min |
 | `429` with `concurrent` from the backend | two requests landed on the same session id; retry, or make sure you're on the latest build (session pool) |
 | `401` mentioning the token on every request | the stored token expired — run `free-pi-cli` once to re-sign-in; no proxy restart needed |

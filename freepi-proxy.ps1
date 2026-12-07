@@ -1,7 +1,7 @@
-# glm-proxy-rs setup for Windows (mirrors install.sh on Linux/macOS)
-#   .\glm-proxy.ps1            check + build, print what you still need to do
-#   .\glm-proxy.ps1 -Run       also start the proxy in a new window
-# Run with: powershell -ExecutionPolicy Bypass -File .\glm-proxy.ps1
+# freepi-proxy-rs setup for Windows (mirrors install.sh on Linux/macOS)
+#   .\freepi-proxy.ps1            check + build, print what you still need to do
+#   .\freepi-proxy.ps1 -Run       also start the proxy in a new window
+# Run with: powershell -ExecutionPolicy Bypass -File .\freepi-proxy.ps1
 
 param(
     [switch]$Run,
@@ -49,8 +49,8 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
     Push-Location $PSScriptRoot
     cargo build --release
     Pop-Location
-    if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $PSScriptRoot "target\release\glm-proxy.exe"))) {
-        Ok "target\release\glm-proxy.exe"
+    if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $PSScriptRoot "target\release\freepi-proxy.exe"))) {
+        Ok "target\release\freepi-proxy.exe"
     } else {
         Bad "build failed - see output above"
     }
@@ -60,19 +60,19 @@ Step "5. Proxy files"
 if ((Test-Path (Join-Path $PSScriptRoot "src\main.rs")) -and (Test-Path (Join-Path $PSScriptRoot "Cargo.toml"))) {
     Ok "Cargo.toml, src\main.rs present"
 } else {
-    Bad "missing proxy files - copy the whole glm-proxy-rs folder"
+    Bad "missing proxy files - copy the whole freepi-proxy-rs folder"
 }
 
 Write-Host ""
 if ($fail) {
-    Write-Host "Fix the '!!' items above, then re-run .\glm-proxy.ps1" -ForegroundColor Yellow
+    Write-Host "Fix the '!!' items above, then re-run .\freepi-proxy.ps1" -ForegroundColor Yellow
     return
 }
 
 Write-Host "All checks passed. Start it with:" -ForegroundColor Green
 Write-Host "  `$env:PORT='$Port'"
 if ($CompatKey -ne "") { Write-Host "  `$env:OPENAI_COMPAT_KEY='$CompatKey'" }
-Write-Host "  .\target\release\glm-proxy.exe"
+Write-Host "  .\target\release\freepi-proxy.exe"
 Write-Host ""
 Write-Host "Then from any machine on the LAN:"
 Write-Host "  `$env:OPENAI_BASE_URL='http://<this-pc-ip>:$Port/v1'"
@@ -85,7 +85,7 @@ if ($Run) {
     Write-Host "`n== starting in a new window =="
     $env:PORT = "$Port"
     if ($CompatKey -ne "") { $env:OPENAI_COMPAT_KEY = $CompatKey }
-    Start-Process -FilePath (Join-Path $PSScriptRoot "target\release\glm-proxy.exe") -WorkingDirectory $PSScriptRoot
+    Start-Process -FilePath (Join-Path $PSScriptRoot "target\release\freepi-proxy.exe") -WorkingDirectory $PSScriptRoot
     Start-Sleep -Seconds 2
     Write-Host "started - check its window for the URL and catalog line"
 }

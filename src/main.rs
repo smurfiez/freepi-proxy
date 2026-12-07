@@ -1,4 +1,4 @@
-// glm-proxy-rs: OpenAI-compatible endpoint over free-pi's free models.
+// freepi-proxy: OpenAI-compatible endpoint over free-pi's free models.
 //
 // Talks directly to https://api.freepi.ai/v1 (OpenAI-compatible wire format) using
 // the sign-in token from ~/.free-pi/agent/credentials.json - no node subprocess.
@@ -313,8 +313,8 @@ async fn main() {
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8789);
     let max_conc: usize = std::env::var("MAX_CONCURRENT").ok().and_then(|p| p.parse().ok()).unwrap_or(3);
-    let log_path = std::env::var("GLM_PROXY_LOG").map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("glm-proxy.log"));
+    let log_path = std::env::var("FREEPI_PROXY_LOG").map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("freepi-proxy.log"));
 
     if read_jwt().is_none() {
         eprintln!("No free-pi token in ~/.free-pi/agent/credentials.json - run free-pi-cli once to sign in.");
@@ -352,7 +352,7 @@ async fn main() {
         urls = format!("{urls} and http://{ip}:{port}/v1");
     }
     println!(
-        "glm-proxy-rs: free-pi on {urls} (auth {})",
+        "freepi-proxy: free-pi on {urls} (auth {})",
         if state.key.is_some() { "on" } else { "OFF" }
     );
     if host != "127.0.0.1" && state.key.is_none() {
