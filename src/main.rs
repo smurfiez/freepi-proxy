@@ -37,6 +37,10 @@ struct AppState {
     catalog: Arc<Vec<String>>,
     sem: Arc<Semaphore>,
     key: Option<Arc<String>>,
+    // The backend counts distinct recent x-session-ids against the per-account
+    // 4-session limit. Reuse ONE id for headerless requests instead of minting
+    // a new uuid per call, or the proxy itself exhausts your slots.
+    default_session: Arc<String>,
 }
 
 // ---------------------------------------------------------------- token
@@ -133,12 +137,12 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         .into_response();
     }
 
-    // stable backend session per conversation thread; fresh uuid otherwise
+    // stable backend session per conversation thread; one shared id otherwise
     let session_id = headers
         .get("x-conversation-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| state.default_session.to_string());
 
     let stream = body.0.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
 
@@ -224,6 +228,7 @@ async fn main() {
         catalog: Arc::new(catalog),
         sem: Arc::new(Semaphore::new(max_conc)),
         key: std::env::var("OPENAI_COMPAT_KEY").ok().map(Arc::from),
+        default_session: Arc::new(uuid::Uuid::new_v4().to_string()),
     };
 
     let app = Router::new()
